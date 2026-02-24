@@ -1,0 +1,114 @@
+# LightStereo-Instance
+Official PyTorch implementation of "LightStereo-Instance: A Unified Real-Time Model for Stereo Matching and Instance Segmentation". Includes code and the KITTI2015-IS dataset.
+
+## Installation
+
+### Dependencies
+- Python >= 3.8
+- PyTorch >= 1.13.1
+- torchvision
+- timm == 0.4.12
+- pyyaml
+- tensorboard
+- opencv-python
+- tqdm
+- scikit-image
+- easydict
+- thop
+- matplotlib
+- open3d
+- easydict
+
+### Step-by-step Installation
+
+**1. Git clone and enter the project root directory**
+
+**2. Create a conda environment:**
+```bash
+conda create -n lightstereo-ins python=3.9 -y
+conda activate lightstereo-ins
+```
+
+**3. Install PyTorch:**
+*(You can adjust the CUDA version according to your machine's environment)*
+```bash
+pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu128
+```
+
+**4. Install other dependencies:**
+```bash
+pip install -r requirements.txt
+```
+
+## Prepare KITTI2015-IS Dataset
+
+KITTI stereo dataset is available at the KITTI [official website](https://www.cvlibs.net/datasets/kitti/eval_scene_flow.php?benchmark=stereo).
+Please download the dataset and place it in the `data/KITTI15` directory.
+To achieve better performance, you need to put the YOLO weights (`data/yolo.pt`) in this directory too. You can get the weights by training yourself or use the weights we provide.
+The directory structure should be as follows:
+
+```text
+data
+|   KITTI15
+...
+|   |   ├── calib
+|   |   ├── training
+|   |   |   ├── disp_noc_0
+|   |   |   ├── disp_noc_1
+|   |   |   ├── disp_occ_0
+|   |   |   ├── disp_occ_1
+|   |   |   ├── flow_noc
+|   |   |   ├── flow_occ
+|   |   |   ├── image_2
+|   |   |   ├── image_3
+|   |   |   ├── obj_map
+|   |   |   ├── seg_label
+|   |   |   ├── viz_flow_occ
+|   |   |   ├── viz_flow_occ_dilate_1
+...
+|   |   ├── testing
+|   |   |   ├── image_2
+|   |   |   ├── image_3
+|
+|   yolo.pt
+...
+```
+
+### Reference
+
+```bibtex
+@inproceedings{kitti2015,
+  title={Object scene flow for autonomous vehicles},
+  author={Menze, Moritz and Geiger, Andreas},
+  booktitle={CVPR},
+  year={2015}
+}
+```
+
+## Train
+Use the pretrained weights from the  [official Lightstereo repository](https://github.com/XiandaGuo/OpenStereo). Specify the checkpoint path in the YAML config file.
+```
+python tools/train.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml
+```
+
+## Get trained model
+
+You can get the pretrained weights on[drive](https://drive.google.com/file/d/1IBAtLcYEG3uGcEyuhcQ47dPbBPg8t2xi/view?usp=drive_link).
+
+## Val
+
+```
+python tools/eval.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml  --pretrained_model your_pretrained_ckpt_path
+```
+
+## Infer
+Infer the trained model by
+```
+python tools/infer.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml --left_img_path your_left_img_path --right_img_path your_right_img_path
+```
+
+Infer pointcloud by
+```
+python tools/inferpointcloud.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml --left_img_path your_left_img_path --right_img_path your_right_img_path
+```
+
