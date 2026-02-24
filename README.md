@@ -44,8 +44,10 @@ pip install -r requirements.txt
 
 KITTI stereo dataset is available at the KITTI [official website](https://www.cvlibs.net/datasets/kitti/eval_scene_flow.php?benchmark=stereo).
 Please download the dataset and place it in the `data/KITTI15` directory.
+
 The KITTI2015-IS annotations are provided as JSON files under `data/KITTI15/training/json`.
 If you want to train the model, you need to convert the annotations into YOLO label format following the structure in `data/KITTI15/training/seg_label`.
+
 To achieve better performance, you need to put the YOLO weights (`data/yolo.pt`) in this directory too. You can get the weights by training yourself or use the weights we provide.
 The directory structure should be as follows:
 
