@@ -87,13 +87,6 @@ data
 
 ## Train
 Use the pretrained weights from the  [official Lightstereo repository](https://github.com/XiandaGuo/OpenStereo). Specify the checkpoint path in the YAML config file.
-```
-python tools/train.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml
-```
-
-## Get trained model
-
-You can get the pretrained weights on [drive](https://drive.google.com/file/d/1IBAtLcYEG3uGcEyuhcQ47dPbBPg8t2xi/view?usp=drive_link).
 
 ```bibtex
 @inproceedings{guo2025lightstereo,
@@ -103,6 +96,14 @@ You can get the pretrained weights on [drive](https://drive.google.com/file/d/1I
         year={2025}
 }
 ```
+
+```
+python tools/train.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml
+```
+
+## Get trained model
+
+You can get the pretrained weights on [drive](https://drive.google.com/file/d/1IBAtLcYEG3uGcEyuhcQ47dPbBPg8t2xi/view?usp=drive_link).
 
 ## Val
 
