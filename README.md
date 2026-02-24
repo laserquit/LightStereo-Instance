@@ -87,7 +87,10 @@ data
 
 ## Train
 Use the pretrained weights from the  [official Lightstereo repository](https://github.com/XiandaGuo/OpenStereo). Specify the checkpoint path in the YAML config file.
-
+```
+python tools/train.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml
+```
+### Reference
 ```bibtex
 @inproceedings{guo2025lightstereo,
         title={Lightstereo: Channel boost is all you need for efficient 2d cost aggregation},
@@ -95,10 +98,6 @@ Use the pretrained weights from the  [official Lightstereo repository](https://g
         booktitle={ICRA},
         year={2025}
 }
-```
-
-```
-python tools/train.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml
 ```
 
 ## Get trained model
