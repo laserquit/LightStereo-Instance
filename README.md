@@ -93,7 +93,16 @@ python tools/train.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml
 
 ## Get trained model
 
-You can get the pretrained weights on[drive](https://drive.google.com/file/d/1IBAtLcYEG3uGcEyuhcQ47dPbBPg8t2xi/view?usp=drive_link).
+You can get the pretrained weights on [drive](https://drive.google.com/file/d/1IBAtLcYEG3uGcEyuhcQ47dPbBPg8t2xi/view?usp=drive_link).
+
+```bibtex
+@inproceedings{guo2025lightstereo,
+        title={Lightstereo: Channel boost is all you need for efficient 2d cost aggregation},
+        author={Guo, Xianda and Zhang, Chenming and Zhang, Youmin and Zheng, Wenzhao and Nie, Dujun  and Chen, Long},
+        booktitle={ICRA},
+        year={2025}
+}
+```
 
 ## Val
 
