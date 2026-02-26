@@ -21,7 +21,10 @@ Official PyTorch implementation of "LightStereo-Instance: A Unified Real-Time Mo
 
 ### Step-by-step Installation
 
-**1. Git clone and enter the project root directory**
+**1. Git clone this repo and enter the project root directory**
+```bash
+git clone https://github.com/laserquit/LightStereo-Instance.git
+```
 
 **2. Create a conda environment:**
 ```bash
