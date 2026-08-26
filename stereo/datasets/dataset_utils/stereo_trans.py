@@ -9,6 +9,47 @@ from PIL import Image
 from torchvision.transforms import ColorJitter
 
 
+def clip_polygon_to_rect(polygon, xmin, ymin, xmax, ymax):
+    """Clip an Nx2 polygon to an axis-aligned rectangle."""
+    points = [np.asarray(point, dtype=np.float32) for point in polygon]
+
+    def clip_edge(vertices, inside, intersect):
+        if not vertices:
+            return []
+        output = []
+        previous = vertices[-1]
+        previous_inside = inside(previous)
+        for current in vertices:
+            current_inside = inside(current)
+            if current_inside:
+                if not previous_inside:
+                    output.append(intersect(previous, current))
+                output.append(current)
+            elif previous_inside:
+                output.append(intersect(previous, current))
+            previous = current
+            previous_inside = current_inside
+        return output
+
+    def vertical_intersection(first, second, x_value):
+        delta = second - first
+        denominator = delta[0] if abs(delta[0]) > 1e-12 else 1.0
+        ratio = (x_value - first[0]) / denominator
+        return np.array([x_value, first[1] + ratio * delta[1]], dtype=np.float32)
+
+    def horizontal_intersection(first, second, y_value):
+        delta = second - first
+        denominator = delta[1] if abs(delta[1]) > 1e-12 else 1.0
+        ratio = (y_value - first[1]) / denominator
+        return np.array([first[0] + ratio * delta[0], y_value], dtype=np.float32)
+
+    points = clip_edge(points, lambda p: p[0] >= xmin, lambda a, b: vertical_intersection(a, b, xmin))
+    points = clip_edge(points, lambda p: p[0] <= xmax, lambda a, b: vertical_intersection(a, b, xmax))
+    points = clip_edge(points, lambda p: p[1] >= ymin, lambda a, b: horizontal_intersection(a, b, ymin))
+    points = clip_edge(points, lambda p: p[1] <= ymax, lambda a, b: horizontal_intersection(a, b, ymax))
+    return np.asarray(points, dtype=np.float32).reshape(-1, 2)
+
+
 class Compose(object):
     def __init__(self, transforms):
         self.transforms = transforms
@@ -113,27 +154,22 @@ class RandomCrop(object):
             new_labels = []
             for label in sample['seg_labels']:
                 poly = np.array(label['polygon']).reshape(-1, 2)
-                x_min_orig, y_min_orig = poly[:, 0].min(), poly[:, 1].min()
-                x_max_orig, y_max_orig = poly[:, 0].max(), poly[:, 1].max()
-                orig_area = max(1e-6, (x_max_orig - x_min_orig) * (y_max_orig - y_min_orig))
+                orig_area = max(1e-6, abs(cv2.contourArea(poly.astype(np.float32))))
 
-                # 移动并剪裁多边形
+                # Shift to crop coordinates and compute the actual polygon-box
+                # intersection instead of clamping vertices independently.
                 poly[:, 0] -= x0
                 poly[:, 1] -= y0
-                poly[:, 0] = np.clip(poly[:, 0], 0, crop_w)
-                poly[:, 1] = np.clip(poly[:, 1], 0, crop_h)
+                poly = clip_polygon_to_rect(
+                    poly, 0.0, 0.0, crop_w - 1.0, crop_h - 1.0
+                )
+                if len(poly) < 3:
+                    continue
+                clipped_area = abs(cv2.contourArea(poly.astype(np.float32)))
 
-                x_min_new, y_min_new = poly[:, 0].min(), poly[:, 1].min()
-                x_max_new, y_max_new = poly[:, 0].max(), poly[:, 1].max()
-                new_area = max(0.0, (x_max_new - x_min_new) * (y_max_new - y_min_new))
-
-                inter_xmin = max(x_min_orig, x0)
-                inter_ymin = max(y_min_orig, y0)
-                inter_xmax = min(x_max_orig, x0 + crop_w)
-                inter_ymax = min(y_max_orig, y0 + crop_h)
-                inter_area = max(0.0, (inter_xmax - inter_xmin) * (inter_ymax - inter_ymin))
-
-                if inter_area > 0 and (inter_area / orig_area) > 0.3 and new_area > 0:
+                if clipped_area / orig_area > 0.3:
+                    x_min_new, y_min_new = poly[:, 0].min(), poly[:, 1].min()
+                    x_max_new, y_max_new = poly[:, 0].max(), poly[:, 1].max()
                     xc = (x_min_new + x_max_new) / 2.0 / crop_w
                     yc = (y_min_new + y_max_new) / 2.0 / crop_h
                     bw = (x_max_new - x_min_new) / crop_w
@@ -260,26 +296,9 @@ class RandomErase(object):
         if 'super_pixel_label' in sample:
             sample['occ_mask_2'] = occ_mask_2
 
-        # 处理实例分割标签（仅在执行了擦除时处理）
-        if erase_regions and 'seg_labels' in sample:
-            valid_labels = []
-            for label in sample['seg_labels']:
-                # 获取边界框中心点
-                x_center = (label['bbox'][0] + label['bbox'][2]) / 2
-                y_center = (label['bbox'][1] + label['bbox'][3]) / 2
-                
-                # 检查中心点是否在任何擦除区域内
-                keep = True
-                for (x0, y0, dx, dy) in erase_regions:
-                    if (x0 <= x_center <= x0 + dx and 
-                        y0 <= y_center <= y0 + dy):
-                        keep = False
-                        break
-                
-                if keep:
-                    valid_labels.append(label)
-            
-            sample['seg_labels'] = valid_labels
+        # RandomErase simulates occlusion in the right stereo view only.  The
+        # unchanged left view supplies segmentation supervision, so its instance
+        # labels must remain untouched.
 
         return sample
 

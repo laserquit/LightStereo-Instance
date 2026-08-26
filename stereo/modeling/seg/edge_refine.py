@@ -12,7 +12,7 @@ from stereo.modeling.common.edge_utils import (
     SobelFilter2d,
 )
 
-__all__ = ["EdgeGuidedProtoRefiner", "EdgeAlignLossProto"]
+__all__ = ["EdgeGuidedProtoRefiner", "EdgeAlignLossProto", "EdgeAlignLossInstance"]
 
 class EdgeGuidedProtoRefiner(nn.Module):
     """
@@ -68,6 +68,10 @@ class EdgeGuidedProtoRefiner(nn.Module):
             in_ch = mid
         blocks += [nn.Conv2d(mid, nm, 1)]
         self.fuse = nn.Sequential(*blocks)
+        # Start as an exact identity mapping so the randomly initialized SSEG
+        # branch cannot destroy pretrained segmentation prototypes.
+        nn.init.zeros_(self.fuse[-1].weight)
+        nn.init.zeros_(self.fuse[-1].bias)
         # 工具
         self._sobel = SobelFilter2d()
     def _preprocess_edge(self, edge_map: torch.Tensor, target_hw: Tuple[int, int]) -> torch.Tensor:
@@ -165,3 +169,83 @@ class EdgeAlignLossProto(nn.Module):
             losses.append(l1)
 
         return sum(losses) if len(losses) > 1 else losses[0]
+
+
+class EdgeAlignLossInstance(nn.Module):
+    """Supervise instance boundaries and use disparity edges only as weights.
+
+    A disparity map contains object-internal depth discontinuities and background
+    edges, so it is not a valid segmentation target by itself.  Ground-truth mask
+    boundaries define *where* an instance must end; aligned disparity edges only
+    increase the penalty near geometrically informative locations.
+    """
+
+    def __init__(self, mode: str = "dice+l1", alpha: float = 2.0, smooth: float = 1e-6):
+        super().__init__()
+        self.mode = mode
+        self.alpha = alpha
+        self.smooth = smooth
+        self.sobel = SobelFilter2d()
+
+    @staticmethod
+    def _crop_to_boxes(values: torch.Tensor, boxes: torch.Tensor) -> torch.Tensor:
+        count, height, width = values.shape
+        rows = torch.arange(height, device=values.device, dtype=boxes.dtype)[None, :, None]
+        cols = torch.arange(width, device=values.device, dtype=boxes.dtype)[None, None, :]
+        x1, y1, x2, y2 = boxes.unbind(dim=1)
+        valid = (
+            (cols >= x1[:, None, None])
+            & (cols < x2[:, None, None])
+            & (rows >= y1[:, None, None])
+            & (rows < y2[:, None, None])
+        )
+        return values * valid.to(values.dtype)
+
+    def forward(
+        self,
+        mask_logits: torch.Tensor,
+        gt_masks: torch.Tensor,
+        disparity_edge: torch.Tensor,
+        boxes: torch.Tensor,
+    ) -> torch.Tensor:
+        if mask_logits.numel() == 0:
+            return mask_logits.sum()
+        count, height, width = mask_logits.shape
+        if gt_masks.shape != mask_logits.shape:
+            raise ValueError(
+                f"gt_masks must match mask_logits, got {tuple(gt_masks.shape)} "
+                f"and {tuple(mask_logits.shape)}"
+            )
+        probabilities = mask_logits.sigmoid().unsqueeze(1)
+        predicted_edge = self.sobel(probabilities)[2].squeeze(1)
+        predicted_edge = predicted_edge / predicted_edge.flatten(1).amax(dim=1).clamp_min(self.smooth)[:, None, None]
+
+        target_edge = self.sobel(gt_masks.float().unsqueeze(1))[2].squeeze(1)
+        target_edge = target_edge / target_edge.flatten(1).amax(dim=1).clamp_min(self.smooth)[:, None, None]
+
+        geometry_edge = F.interpolate(
+            disparity_edge,
+            size=(height, width),
+            mode="bilinear",
+            align_corners=False,
+        ).expand(count, -1, -1, -1).squeeze(1)
+        predicted_edge = self._crop_to_boxes(predicted_edge, boxes)
+        target_edge = self._crop_to_boxes(target_edge, boxes)
+        geometry_edge = self._crop_to_boxes(geometry_edge, boxes)
+        valid = self._crop_to_boxes(torch.ones_like(predicted_edge), boxes)
+        weights = 1.0 + self.alpha * geometry_edge
+
+        losses = torch.zeros(count, device=mask_logits.device, dtype=mask_logits.dtype)
+        if "dice" in self.mode:
+            intersection = (predicted_edge * target_edge * weights).sum(dim=(1, 2))
+            denominator = (
+                (predicted_edge.square() * weights).sum(dim=(1, 2))
+                + (target_edge.square() * weights).sum(dim=(1, 2))
+            )
+            losses = losses + 1.0 - (2.0 * intersection + self.smooth) / (denominator + self.smooth)
+        if "l1" in self.mode:
+            weighted_valid = weights * valid
+            l1 = (weighted_valid * (predicted_edge - target_edge).abs()).sum(dim=(1, 2))
+            l1 = l1 / weighted_valid.sum(dim=(1, 2)).clamp_min(self.smooth)
+            losses = losses + l1
+        return losses.sum()

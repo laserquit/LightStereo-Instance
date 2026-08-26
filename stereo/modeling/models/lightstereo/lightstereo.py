@@ -44,6 +44,20 @@ class LightStereo(nn.Module):
         super().__init__()
         self.max_disp = cfgs.MAX_DISP
         self.left_att = cfgs.LEFT_ATT
+        self.loss_balancing = str(cfgs.get('LOSS_BALANCING', 'uncertainty')).lower()
+        if self.loss_balancing not in {'uncertainty', 'fixed'}:
+            raise ValueError(
+                f"Unsupported LOSS_BALANCING={self.loss_balancing!r}; "
+                "expected 'uncertainty' or 'fixed'"
+            )
+        fixed_weights = cfgs.get('LOSS_WEIGHTS', [1.0, 1.0])
+        if len(fixed_weights) != 2:
+            raise ValueError('LOSS_WEIGHTS must contain stereo and segmentation weights')
+        self.register_buffer(
+            'fixed_task_weights',
+            torch.tensor(fixed_weights, dtype=torch.float32),
+            persistent=False,
+        )
 
         # backbobe
         self.backbone = Backbone(cfgs.get('BACKCONE', 'MobileNetv2'))
@@ -53,7 +67,12 @@ class LightStereo(nn.Module):
         self.proj_p5 = nn.Conv2d(160, 256, kernel_size=1) # Map c5 from 160 to 256
         
         # detection head
-        self.head = Head(in_ch_l4 = 128,in_ch_l6 = 128,in_ch_l10 = 256 , nc=6)  # MobileNetv2输出的通道数: [p2, p3, p4, c5]:[24, 32, 96, 160] 
+        self.head = Head(
+            in_ch_l4=128,
+            in_ch_l6=128,
+            in_ch_l10=256,
+            nc=int(cfgs.NUM_CLASSES),
+        )
 
         # state_dict = self.head.state_dict()
         # for key in state_dict.keys():
@@ -82,10 +101,27 @@ class LightStereo(nn.Module):
 
         self.refine_3 = BasicDeconv2d(16, 9, kernel_size=4, stride=2, padding=1)
         self.seg_post = EdgeAwareSegPost(nm=32, lambda_edge=1.0, mid=64, dilations=(1,2), loss_mode="dice+l1", alpha=2.0)
+        self.edge_loss_weight = float(cfgs.get('EDGE_LOSS_WEIGHT', 0.05))
+        self.edge_loss_start_epoch = int(cfgs.get('EDGE_LOSS_START_EPOCH', 10))
+        self.edge_loss_warmup_epochs = int(cfgs.get('EDGE_LOSS_WARMUP_EPOCHS', 10))
+        self.train_epoch = 0
         #loss
-        self.seg_loss_function=SegmentationLoss()
+        self.seg_loss_function = SegmentationLoss(nc=int(cfgs.NUM_CLASSES))
 
-        self.uncertainty_loss = MultiTaskUncertaintyLoss(num_tasks=3)
+        self.uncertainty_loss = MultiTaskUncertaintyLoss(num_tasks=2)
+
+    def set_train_epoch(self, epoch):
+        """Set the epoch used by the delayed edge-regularization schedule."""
+        self.train_epoch = int(epoch)
+
+    def current_edge_loss_weight(self):
+        if self.edge_loss_weight <= 0.0 or self.train_epoch < self.edge_loss_start_epoch:
+            return 0.0
+        if self.edge_loss_warmup_epochs <= 0:
+            return self.edge_loss_weight
+        elapsed = self.train_epoch - self.edge_loss_start_epoch + 1
+        progress = min(1.0, elapsed / self.edge_loss_warmup_epochs)
+        return self.edge_loss_weight * progress
 
 
     def forward(self, data):
@@ -180,18 +216,14 @@ class LightStereo(nn.Module):
             disp_4 = F.interpolate(init_disp, image1.shape[2:], mode='bilinear', align_corners=False)
             disp_4 *= 4
             result['disp_4'] = disp_4
-            if loss_edge_dict is not None and 'loss_edge_proto' in loss_edge_dict:
-                # 保证放入 tensor（已是 tensor）；也可以转成 scalar later
-                result['loss_edge_proto'] = loss_edge_dict['loss_edge_proto']
-            else:
-                # 放入 0 张量，device 与 disp_pred 一致，便于 later += 操作
-                result['loss_edge_proto'] = torch.tensor(0.0, device=disp_pred.device, dtype=disp_pred.dtype)
+            if loss_edge_dict is not None and 'disp_edge' in loss_edge_dict:
+                result['disp_edge'] = loss_edge_dict['disp_edge']
         #print("infer time:",(time.time()-time0)*1000,"ms")
 
         return result
 
 
-    def get_loss(self, model_pred, input_data):
+    def get_loss(self, model_pred, input_data, collect_metrics=True):
         # 立体匹配损失部分
         disp_gt = input_data["disp"]  # [bz, h, w]
         disp_gt = disp_gt.unsqueeze(1)  # [bz, 1, h, w]
@@ -206,7 +238,6 @@ class LightStereo(nn.Module):
 
         # 初始化目标检测损失
         seg_loss = 0
-        seg_loss_info = {}
 
         #total_loss = stereo_loss#测试
         
@@ -214,39 +245,76 @@ class LightStereo(nn.Module):
         seg_pred = model_pred['seg_pred']
         targets = input_data["seg_labels"]  # 目标检测标签字典
         #print("输入格式",targets)
-        seg_batch_input=prepare_seg_batch(targets)
+        if not isinstance(seg_pred, (tuple, list)) or len(seg_pred) != 3:
+            raise RuntimeError(
+                "Training expects segmentation output (features, coefficients, prototypes)"
+            )
+        proto = seg_pred[2]
+        image_height, image_width = input_data["left"].shape[-2:]
+        seg_batch_input = prepare_seg_batch(
+            targets,
+            img_size=(image_width, image_height),
+            mask_size=proto.shape[-2:],
+            device=proto.device,
+        )
         #print("batch格式",seg_batch_input)
 
-        seg_loss, seg_loss_components = self.seg_loss_function(seg_pred, seg_batch_input)
+        seg_loss, seg_loss_components, edge_loss = self.seg_loss_function(
+            seg_pred,
+            seg_batch_input,
+            edge_map=model_pred.get('disp_edge'),
+        )
+        seg_loss_info = {}
+        if collect_metrics:
+            component_names = ('box', 'mask', 'cls', 'dfl')
+            seg_loss_info = {
+                f'scalar/train/loss_seg_{name}': component.item()
+                for name, component in zip(component_names, seg_loss_components)
+            }
         # print(f"SEGMENT Loss: {seg_loss}")
         # print(f"Box/Seg/Cls/DFL Loss: {seg_loss_components}")
         # print(f"stereo loss:{stereo_loss}")
 
 
-        edge_loss = model_pred.get('loss_edge_proto', None)
-        #edge_loss = None
+        edge_weight = self.current_edge_loss_weight()
+        seg_objective = seg_loss + edge_weight * edge_loss
+        task_losses = [stereo_loss, seg_objective]
+        if self.loss_balancing == 'uncertainty':
+            total_loss = self.uncertainty_loss(task_losses)
+            task_weights = torch.exp(-self.uncertainty_loss.log_vars.detach())
+            if collect_metrics:
+                for name, weight, log_var in zip(
+                    ('disp', 'seg'),
+                    task_weights,
+                    self.uncertainty_loss.log_vars.detach(),
+                ):
+                    seg_loss_info[f'scalar/train/task_weight_{name}'] = weight.item()
+                    seg_loss_info[f'scalar/train/task_log_var_{name}'] = log_var.item()
+        else:
+            total_loss = sum(
+                weight.to(loss) * loss
+                for weight, loss in zip(self.fixed_task_weights, task_losses)
+            )
+            if collect_metrics:
+                for name, weight in zip(('disp', 'seg'), self.fixed_task_weights):
+                    seg_loss_info[f'scalar/train/task_weight_{name}'] = weight.item()
 
-        #print(f"edge loss:{edge_loss}")
-
-        if edge_loss is None:
-            # 如果没有提供，设置为0
-            edge_loss = torch.tensor(0.0, device=disp_pred.device, dtype=disp_pred.dtype)
-
-        #total_loss = self.uncertainty_loss([stereo_loss,seg_loss,edge_loss])
-
-        total_loss = seg_loss + stereo_loss + edge_loss
+        if collect_metrics:
+            seg_loss_info['scalar/train/edge_loss_weight'] = edge_weight
+            seg_loss_info['scalar/train/loss_seg_objective'] = seg_objective.item()
 
         #print(f"total loss:{total_loss}")
 
         
-        # 记录损失信息
-        loss_info = {
-            'scalar/train/loss_disp': stereo_loss.item(),
-            'scalar/train/loss_det': seg_loss.item(),
-            'scalar/train/loss_edge': edge_loss.item(),
-            'scalar/train/total_loss': total_loss.item()
-        }
-        loss_info.update(seg_loss_info)
+        loss_info = {}
+        if collect_metrics:
+            loss_info = {
+                'scalar/train/loss_disp': stereo_loss.item(),
+                'scalar/train/loss_det': seg_loss.item(),
+                'scalar/train/loss_edge': edge_loss.item(),
+                'scalar/train/total_loss': total_loss.item()
+            }
+            loss_info.update(seg_loss_info)
         
         return total_loss, loss_info
     

@@ -7,7 +7,7 @@ import torch.distributed as dist
 from easydict import EasyDict
 from PIL import Image
 import cv2
-from torchvision.ops import nms
+from torchvision.ops import batched_nms
 import matplotlib.pyplot as plt
 import glob
 import torch.nn.functional as F
@@ -20,7 +20,8 @@ from stereo.utils import common_utils
 from stereo.modeling.models.lightstereo.trainer import Trainer
 from stereo.utils.disp_color import disp_to_color
 from stereo.datasets.dataset_template import build_transform_by_cfg
-from stereo.modeling.models.lightstereo.infer_module import crop_mask, tensor2SEG, scale_boxes, process_mask_native
+from stereo.modeling.models.lightstereo.infer_module import crop_mask, tensor2SEG, scale_boxes, process_mask_native, remove_right_top_padding
+from stereo.utils.class_schema import KITTI_INSTANCE_CLASS_NAMES, model_ids_to_annotation_ids
 import time
 
 total_time = 0
@@ -40,9 +41,7 @@ def crop_from_right_top_pad(arr_2d: np.ndarray, H0: int, W0: int, th: int = 384,
     return arr_2d
 
 # 类别名称
-class_names = [
-    "none", "car", "trunk", "bus", "bicycle", "person",
-]
+class_names = list(KITTI_INSTANCE_CLASS_NAMES)
 
 # 为每个类别指定固定的颜色（BGR）
 # 如果扩展类别或没有命中映射，将自动使用可重复的哈希颜色
@@ -59,7 +58,7 @@ def parse_config():
     parser = argparse.ArgumentParser(description='arg parser')
     parser.add_argument('--dist_mode', action='store_true', default=False, help='torchrun ddp multi gpu')
     parser.add_argument('--cfg_file', type=str, default="cfgs/lightstereo/lightstereo_s_kitti.yaml", help='specify the config for eval')
-    parser.add_argument('--pretrained_model', type=str, default="testdata\lightstereo-instance.pth", help='pretrained_model')
+    parser.add_argument('--pretrained_model', type=str, default="s-with-yolopt.pth", help='pretrained_model')
     parser.add_argument('--output_dir', type=str, default="./singleoutput", help='output directory for results')
     parser.add_argument('--disable_amp', action='store_true', help='disable automatic mixed precision')
     # 添加单张图片路径参数
@@ -149,7 +148,7 @@ def process_mask_native_right_top_pad(protos, masks_in, bboxes, shape, th, tw):
     
     # 裁剪掉填充部分，只保留原始图像区域
     pad_right = max(0, tw - W0)
-    masks = masks[:, pad_top:pad_top+H0, pad_right:pad_right+W0]
+    masks = remove_right_top_padding(masks, (H0, W0), (th, tw))
     
     # 根据边界框进一步裁剪 mask
     masks = crop_mask(masks, bboxes)
@@ -555,12 +554,12 @@ def process_image_pair(model, transform, left_path, right_path, output_dir, args
     if len(boxes) > 0:
         boxes_net = boxes.squeeze(0)
         conf_1d = confidence.squeeze(0)
-        classes_1d = classes.squeeze(0)
+        classes_1d = model_ids_to_annotation_ids(classes.squeeze(0))
         masks_3d = masks.squeeze(0)
 
         # 使用新的映射函数
         boxes_img = map_boxes_back_right_top_pad(boxes_net, in_h, in_w, H0, W0, th, tw)
-        keep = nms(boxes_img, conf_1d, iou_threshold=0.4)
+        keep = batched_nms(boxes_img, conf_1d, classes_1d, iou_threshold=0.4)
 
         boxes_img = boxes_img[keep]
         conf_1d = conf_1d[keep]

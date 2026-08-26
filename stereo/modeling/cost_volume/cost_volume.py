@@ -44,7 +44,7 @@ def correlation_volume(left_feature, right_feature, max_disp):
 def compute_volume(reference_embedding, target_embedding, maxdisp, side='left'):
     batch, channel, height, width = reference_embedding.size()
 
-    cost = torch.zeros(batch, channel, maxdisp, height, width, device='cuda').type_as(reference_embedding)
+    cost = reference_embedding.new_zeros(batch, channel, maxdisp, height, width)
     cost[:, :, 0, :, :] = reference_embedding - target_embedding
     for idx in range(1, maxdisp):
         if side == 'left':
@@ -106,7 +106,7 @@ def build_corr_volume(img_left, img_right, max_disp):
 
 
 def build_sub_volume(feat_l, feat_r, maxdisp):
-    cost = torch.zeros((feat_l.size()[0], maxdisp, feat_l.size()[2], feat_l.size()[3]), device='cuda')
+    cost = feat_l.new_zeros((feat_l.size()[0], maxdisp, feat_l.size()[2], feat_l.size()[3]))
     for i in range(maxdisp):
         cost[:, i, :, :i] = feat_l[:, :, :, :i].abs().sum(1)
         if i > 0:
