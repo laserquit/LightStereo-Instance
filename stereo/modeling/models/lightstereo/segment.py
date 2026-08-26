@@ -43,13 +43,16 @@ class Head(nn.Module):
         depth_mult: float = 0.5,
         width_mult: float = 0.25,
         max_channels: int = 1024,
-        use_proto_ch_param: bool = False,  # 如果你的 Segment 支持 proto_ch（YAML 的 256），可置 True
     ):
         super().__init__()
         # 按 YAML 配置缩放后的三路输出通道
         self.c3 = width_round(256, width_mult, max_channels)   # P3
         self.c4 = width_round(512, width_mult, max_channels)   # P4
         self.c5 = width_round(1024, width_mult, max_channels)  # P5
+        # YOLO scales the nominal 256-channel prototype hidden width with the
+        # same width multiplier as the neck.  For the nano/S configuration this
+        # is 64, not Segment's unscaled default of 256.
+        self.npr = width_round(256, width_mult, max_channels)
         # 对应 YAML 的 repeats=2，按 depth_mult 缩放
         n2 = depth_round(2, depth_mult)
         # 11: upsample
@@ -76,13 +79,13 @@ class Head(nn.Module):
         self.concat4 = Concat(1)
         # 22: C3k2 [1024, True] -> P5
         self.c3k2_22 = C3k2(self.c4 + in_ch_l10, self.c5, n=n2, c3k=True)
-        # 23: Segment [nc, 32, 256]
-        self.use_proto_ch_param = use_proto_ch_param
-        if use_proto_ch_param:
-            # 如果你的 Segment 实现是 Segment(nc, nm, proto_ch) 并自动接收 in_ch=[P3,P4,P5]
-            self.seg = Segment(nc=nc, nm=32, ch=256)  # 注意：这里的 ch=256 是 proto 通道，非金字塔输入通道
-        else:
-            self.seg = Segment(nc=nc, nm=32, ch=(self.c3, self.c4, self.c5))
+        # 23: Segment [nc, nm, npr] on the explicit P3/P4/P5 channels.
+        self.seg = Segment(
+            nc=nc,
+            nm=32,
+            npr=self.npr,
+            ch=(self.c3, self.c4, self.c5),
+        )
     def forward(self, x4, x6=None, x10=None):
         # 兼容两种调用：
         # 1) forward(p3, p4, c5)

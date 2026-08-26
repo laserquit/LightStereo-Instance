@@ -1,4 +1,5 @@
 import math
+import warnings
 from typing import Any, Dict, Tuple
 import numpy as np
 import torch
@@ -6,6 +7,9 @@ import torch.nn as nn
 import torch.nn.functional as F
 import cv2
 import matplotlib.pyplot as plt
+
+from stereo.modeling.seg.edge_refine import EdgeAlignLossInstance
+from stereo.utils.class_schema import annotation_id_to_model_id
 
 @torch.no_grad()
 def visualize_after_loss_last_step(
@@ -76,19 +80,19 @@ def visualize_after_loss_last_step(
 class DetectionLoss:
     """Criterion class for computing training losses for YOLOv8 object detection."""
 
-    def __init__(self,  tal_topk: int = 10):  # model must be de-paralleled
+    def __init__(self, tal_topk: int = 10, nc: int = 6):  # model must be de-paralleled
         """Initialize v8DetectionLoss with model parameters and task-aligned assignment settings."""
-        device = torch.device('cuda:0')  # get model device
+        device = torch.device('cpu')
         #h = model.args  # hyperparameters
 
         self.bce = nn.BCEWithLogitsLoss(reduction="none")
         #self.hyp = h
         self.stride = [8, 16, 32]  # model strides
-        self.nc = 6  # number of classes
-        self.no = 6 + 16 * 4
+        self.nc = int(nc)
+        self.no = self.nc + 16 * 4
         self.reg_max = 16
         reg_max=16
-        self.device = torch.device('cuda:0')
+        self.device = device
 
         self.use_dfl = reg_max > 1
 
@@ -117,7 +121,7 @@ class DetectionLoss:
         """Decode predicted object bounding box coordinates from anchor points and distribution."""
         if self.use_dfl:
             b, a, c = pred_dist.shape  # batch, anchors, channels
-            pred_dist = pred_dist.view(b, a, 4, c // 4).softmax(3).matmul(self.proj.type(pred_dist.dtype))
+            pred_dist = pred_dist.view(b, a, 4, c // 4).softmax(3).matmul(self.proj.to(pred_dist))
             # pred_dist = pred_dist.view(b, a, c // 4, 4).transpose(2,3).softmax(3).matmul(self.proj.type(pred_dist.dtype))
             # pred_dist = (pred_dist.view(b, a, c // 4, 4).softmax(2) * self.proj.type(pred_dist.dtype).view(1, 1, -1, 1)).sum(2)
         return dist2bbox(pred_dist, anchor_points, xywh=False)
@@ -185,15 +189,24 @@ class DetectionLoss:
 class SegmentationLoss(DetectionLoss):
     """Criterion class for computing training losses for YOLOv8 segmentation."""
 
-    def __init__(self):  # model must be de-paralleled
+    def __init__(self, nc: int = 6):  # model must be de-paralleled
         """Initialize the v8SegmentationLoss class with model parameters and mask overlap setting."""
-        super().__init__()
+        super().__init__(nc=nc)
         self.overlap = False
+        self.edge_loss = EdgeAlignLossInstance(mode="dice+l1", alpha=2.0)
 
-    def __call__(self, preds: Any, batch: Dict[str, torch.Tensor]) -> Tuple[torch.Tensor, torch.Tensor]:
+    def __call__(
+        self,
+        preds: Any,
+        batch: Dict[str, torch.Tensor],
+        edge_map: torch.Tensor = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Calculate and return the combined loss for detection and segmentation."""
-        loss = torch.zeros(4, device=self.device)  # box, seg, cls, dfl
         feats, pred_masks, proto = preds if len(preds) == 3 else preds[1]
+        self.device = proto.device
+        self.bbox_loss = self.bbox_loss.to(self.device)
+        loss = torch.zeros(4, device=self.device)  # box, seg, cls, dfl
+        edge_loss = proto.sum() * 0.0
         batch_size, _, mask_h, mask_w = proto.shape  # batch size, number of masks, mask height, mask width
         pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
             (self.reg_max * 4, self.nc), 1
@@ -258,8 +271,17 @@ class SegmentationLoss(DetectionLoss):
             if tuple(masks.shape[-2:]) != (mask_h, mask_w):  # downsample
                 masks = F.interpolate(masks[None], (mask_h, mask_w), mode="nearest")[0]
 
-            loss[1] = self.calculate_segmentation_loss(
-                fg_mask, masks, target_gt_idx, target_bboxes, batch_idx, proto, pred_masks, imgsz, self.overlap
+            loss[1], edge_loss = self.calculate_segmentation_loss(
+                fg_mask,
+                masks,
+                target_gt_idx,
+                target_bboxes,
+                batch_idx,
+                proto,
+                pred_masks,
+                imgsz,
+                self.overlap,
+                edge_map=edge_map,
             )
 
         # WARNING: lines below prevent Multi-GPU DDP 'unused gradient' PyTorch errors, do not remove
@@ -271,10 +293,12 @@ class SegmentationLoss(DetectionLoss):
         loss[1] *= 2.0  # seg gain
         loss[2] *= 0.5  # cls gain
         loss[3] *= 1.5  # dfl gain
-        loss = loss * batch_size
-        total_loss=loss[0]+loss[1]+loss[2]+loss[3]
+        # Each component is already normalized by assigned foreground scores or
+        # foreground anchors.  Keep the result batch-size invariant before it is
+        # combined with the mean-reduced stereo and edge objectives.
+        total_loss = loss.sum()
 
-        return total_loss, loss.detach()  # loss(box, cls, dfl)
+        return total_loss, loss.detach(), edge_loss
 
     @staticmethod
     def single_mask_loss(
@@ -338,7 +362,8 @@ class SegmentationLoss(DetectionLoss):
         pred_masks: torch.Tensor,
         imgsz: torch.Tensor,
         overlap: bool,
-    ) -> torch.Tensor:
+        edge_map: torch.Tensor = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Calculate the loss for instance segmentation.
 
@@ -363,6 +388,7 @@ class SegmentationLoss(DetectionLoss):
         """
         _, _, mask_h, mask_w = proto.shape
         loss = 0
+        edge_loss = proto.sum() * 0.0
 
         # Normalize to 0-1
         target_bboxes_normalized = target_bboxes / imgsz[[1, 0, 1, 0]]
@@ -386,14 +412,25 @@ class SegmentationLoss(DetectionLoss):
                 loss += self.single_mask_loss(
                     gt_mask, pred_masks_i[fg_mask_i], proto_i, mxyxy_i[fg_mask_i], marea_i[fg_mask_i]
                 )
+                if edge_map is not None:
+                    instance_logits = torch.einsum(
+                        "in,nhw->ihw", pred_masks_i[fg_mask_i], proto_i
+                    )
+                    edge_loss += self.edge_loss(
+                        instance_logits,
+                        gt_mask,
+                        edge_map[i:i + 1],
+                        mxyxy_i[fg_mask_i],
+                    )
 
             # WARNING: lines below prevents Multi-GPU DDP 'unused gradient' PyTorch errors, do not remove
             else:
                 loss += (proto * 0).sum() + (pred_masks * 0).sum()  # inf sums may lead to nan loss
 
-        return loss / fg_mask.sum()
+        foreground_count = fg_mask.sum().clamp_min(1)
+        return loss / foreground_count, edge_loss / foreground_count
 
-def prepare_det_batch(targets):
+def prepare_det_batch(targets, device):
     """将target格式转换为batch字典格式"""
     batch_idx = []
     cls = []
@@ -412,9 +449,9 @@ def prepare_det_batch(targets):
     
     # 转换为张量并移动到CUDA
     batch = {
-        "batch_idx": torch.tensor(batch_idx, dtype=torch.long, device="cuda:0"),
-        "cls": torch.tensor(cls, dtype=torch.long, device="cuda:0").unsqueeze(-1),  # [N,1]
-        "bboxes": torch.tensor(bboxes, dtype=torch.float32, device="cuda:0")        # [N,4]
+        "batch_idx": torch.tensor(batch_idx, dtype=torch.long, device=device),
+        "cls": torch.tensor(cls, dtype=torch.long, device=device).unsqueeze(-1),  # [N,1]
+        "bboxes": torch.tensor(bboxes, dtype=torch.float32, device=device)        # [N,4]
     }
     return batch
 
@@ -422,7 +459,7 @@ import numpy as np
 import torch
 import cv2
 
-def prepare_seg_batch(targets, img_size=(736, 320), mask_size=(80, 80), device='cuda', debug=False):
+def prepare_seg_batch(targets, img_size, mask_size, device, debug=False):
     """
     targets: List[List[Dict]]
       - class_id: tensor(int)
@@ -430,7 +467,7 @@ def prepare_seg_batch(targets, img_size=(736, 320), mask_size=(80, 80), device='
       - bbox: tensor([xmin,ymin,xmax,ymax]) 绝对像素坐标
       - bbox_norm: tensor([x_center,y_center,width,height]) 归一化 (相对于 img_size)
     img_size: (width, height)  -- 明确为 (W, H)
-    mask_size: (mask_h, mask_w)
+    mask_size: (mask_h, mask_w), derived from the current prototype tensor.
     Returns:
       dict with:
         - batch_idx: (n,1) long
@@ -451,7 +488,12 @@ def prepare_seg_batch(targets, img_size=(736, 320), mask_size=(80, 80), device='
 
             # collect idx and class
             batch_idx.append(image_idx)
-            cls.append(int(label['class_id'].item() if isinstance(label['class_id'], torch.Tensor) else label['class_id']))
+            annotation_class_id = int(
+                label['class_id'].item()
+                if isinstance(label['class_id'], torch.Tensor)
+                else label['class_id']
+            )
+            cls.append(annotation_id_to_model_id(annotation_class_id))
 
             # bbox_norm
             bbox_norm = label['bbox_norm']
@@ -781,6 +823,7 @@ class TaskAlignedAssigner(nn.Module):
         self.alpha = alpha
         self.beta = beta
         self.eps = eps
+        self.cpu_fallback_count = 0
 
     @torch.no_grad()
     def forward(self, pd_scores, pd_bboxes, anc_points, gt_labels, gt_bboxes, mask_gt):
@@ -821,8 +864,15 @@ class TaskAlignedAssigner(nn.Module):
         try:
             return self._forward(pd_scores, pd_bboxes, anc_points, gt_labels, gt_bboxes, mask_gt)
         except torch.cuda.OutOfMemoryError:
+            self.cpu_fallback_count += 1
+            if self.cpu_fallback_count == 1 or self.cpu_fallback_count % 10 == 0:
+                warnings.warn(
+                    'TaskAlignedAssigner CUDA OOM; falling back to CPU '
+                    f'(count={self.cpu_fallback_count}).',
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             # Move tensors to CPU, compute, then move back to original device
-            #LOGGER.warning("CUDA OutOfMemoryError in TaskAlignedAssigner, using CPU")
             cpu_tensors = [t.cpu() for t in (pd_scores, pd_bboxes, anc_points, gt_labels, gt_bboxes, mask_gt)]
             result = self._forward(*cpu_tensors)
             return tuple(t.to(device) for t in result)

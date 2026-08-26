@@ -93,11 +93,25 @@ def log_configs(cfgs, pre='cfgs', logger=None):
         logger.info('%s.%s: %s' % (pre, key, val))
 
 
-def save_checkpoint(model, optimizer, scheduler, scaler, is_dist, epoch, filename='checkpoint'):
+def save_checkpoint(
+    model,
+    optimizer,
+    scheduler,
+    scaler,
+    is_dist,
+    epoch,
+    filename='checkpoint',
+    model_ema=None,
+):
     if is_dist:
-        model_state = model.module.state_dict()
+        raw_model_state = model.module.state_dict()
     else:
-        model_state = model.state_dict()
+        raw_model_state = model.state_dict()
+
+    # Existing evaluation tools load ``model_state``. Store EMA there so the
+    # default evaluation path uses the intended inference weights, while the
+    # raw state remains available for an exact training resume.
+    model_state = model_ema.ema.state_dict() if model_ema is not None else raw_model_state
 
     optim_state = optimizer.state_dict()
     scheduler_state = scheduler.state_dict()
@@ -108,6 +122,10 @@ def save_checkpoint(model, optimizer, scheduler, scaler, is_dist, epoch, filenam
              'optimizer_state': optim_state,
              'scheduler_state': scheduler_state,
              'scaler_state': scaler_state}
+    if model_ema is not None:
+        state['raw_model_state'] = raw_model_state
+        state['ema_updates'] = model_ema.updates
+        state['model_state_source'] = 'ema'
     torch.save(state, filename)
 
 
@@ -139,9 +157,20 @@ def freeze_bn(module):
 #     return new_state_dict
 
 
-def load_params_from_file(model, filename, device, dist_mode, logger, strict=True):
+def load_params_from_file(
+    model,
+    filename,
+    device,
+    dist_mode,
+    logger,
+    strict=True,
+    yolo_pretrained_model=None,
+    state_key='model_state',
+):
     checkpoint = torch.load(filename, map_location=device)
-    pretrained_state_dict = checkpoint['model_state']
+    if state_key not in checkpoint:
+        raise KeyError(f"Checkpoint {filename} does not contain state key '{state_key}'")
+    pretrained_state_dict = checkpoint[state_key]
     tmp_model = model.module if dist_mode else model
     state_dict = tmp_model.state_dict()
 
@@ -182,10 +211,14 @@ def load_params_from_file(model, filename, device, dist_mode, logger, strict=Tru
     if 'head.c3k2_22.m.0.m.0.cv2.bn.weight' not in unupdate_state_dict:
         #print("not load yolo pt")
         pass
-    else:
+    elif yolo_pretrained_model:
         try:
-            yolo_ckpt = torch.load('./data/yolo.pt', map_location=device)
-            print("load yolo pt")
+            if not os.path.isfile(yolo_pretrained_model):
+                raise FileNotFoundError(
+                    f"YOLO pretrained model not found: {yolo_pretrained_model}"
+                )
+            yolo_ckpt = torch.load(yolo_pretrained_model, map_location=device)
+            print(f"load yolo pt: {yolo_pretrained_model}")
             
             # 检查YOLO权重文件的结构
             if 'model_state' in yolo_ckpt:
@@ -203,6 +236,39 @@ def load_params_from_file(model, filename, device, dist_mode, logger, strict=Tru
                     yolo_update_state_dict[key] = val
                 else:
                     yolo_unused_state_dict[key] = val
+
+            parameter_sizes = {
+                key: parameter.numel()
+                for key, parameter in tmp_model.head.named_parameters()
+            }
+            proto_parameter_sizes = {
+                key: size
+                for key, size in parameter_sizes.items()
+                if key.startswith('seg.proto.')
+            }
+            loaded_proto_parameters = sum(
+                size for key, size in proto_parameter_sizes.items()
+                if key in yolo_update_state_dict
+            )
+            total_proto_parameters = sum(proto_parameter_sizes.values())
+            proto_coverage = (
+                loaded_proto_parameters / total_proto_parameters
+                if total_proto_parameters else 1.0
+            )
+            coverage_message = (
+                'YOLO prototype parameter coverage: '
+                f'{loaded_proto_parameters}/{total_proto_parameters} '
+                f'({proto_coverage:.2%})'
+            )
+            if logger:
+                logger.info(coverage_message)
+            else:
+                print(coverage_message)
+            if proto_coverage < 0.90:
+                raise RuntimeError(
+                    coverage_message
+                    + '; prototype architecture is incompatible with the pretrained head'
+                )
             
             # 更新head的权重
             head_state_dict.update(yolo_update_state_dict)
@@ -231,6 +297,13 @@ def load_params_from_file(model, filename, device, dist_mode, logger, strict=Tru
                 logger.error(error_msg)
             else:
                 print(error_msg)
+            raise RuntimeError(error_msg) from e
+
+    return {
+        'updated_keys': set(update_state_dict),
+        'unused_keys': set(unused_state_dict),
+        'unupdated_keys': set(unupdate_state_dict),
+    }
 
 
 def color_map_tensorboard(disp_gt, pred, disp_max=192):

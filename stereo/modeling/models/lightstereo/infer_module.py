@@ -10,15 +10,12 @@ from .loss import dist2bbox, make_anchors
 class tensor2SEG:
     def __init__(self,):  # model must be de-paralleled
         """Initialize v8DetectionLoss with model parameters and task-aligned assignment settings."""
-        device = torch.device('cuda:0')  # get model device
         #h = model.args  # hyperparameters
         #self.hyp = h
         self.stride = [8, 16, 32]  # model strides
-        self.nc = 6  # number of classes
-        self.no = 6 + 16 * 4
         self.reg_max = 16
         reg_max = 16
-        self.proj = torch.arange(reg_max, dtype=torch.float, device=device)
+        self.proj = torch.arange(reg_max, dtype=torch.float)
 
     def decode_scores(self, pred_scores: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """解码类别分数，返回类别索引和置信度"""
@@ -31,7 +28,7 @@ class tensor2SEG:
         """Decode predicted object bounding box coordinates from anchor points and distribution."""
 
         b, a, c = pred_dist.shape  # batch, anchors, channels
-        pred_dist = pred_dist.view(b, a, 4, c // 4).softmax(3).matmul(self.proj.type(pred_dist.dtype))
+        pred_dist = pred_dist.view(b, a, 4, c // 4).softmax(3).matmul(self.proj.to(pred_dist))
         # pred_dist = pred_dist.view(b, a, c // 4, 4).transpose(2,3).softmax(3).matmul(self.proj.type(pred_dist.dtype))
         # pred_dist = (pred_dist.view(b, a, c // 4, 4).softmax(2) * self.proj.type(pred_dist.dtype).view(1, 1, -1, 1)).sum(2)
         return dist2bbox(pred_dist, anchor_points, xywh=False)
@@ -41,8 +38,14 @@ class tensor2SEG:
         """Calculate the sum of the loss for box, cls and dfl multiplied by batch size."""
         feats, pred_masks, proto = preds if len(preds) == 3 else preds[1]
         #feats = preds[1] if isinstance(preds, tuple) else preds
-        pred_distri, pred_scores = torch.cat([xi.view(feats[0].shape[0], self.no, -1) for xi in feats], 2).split(
-            (self.reg_max * 4, self.nc), 1
+        output_channels = feats[0].shape[1]
+        class_count = output_channels - self.reg_max * 4
+        if class_count <= 0:
+            raise ValueError(f"Invalid segmentation output width: {output_channels}")
+        pred_distri, pred_scores = torch.cat(
+            [xi.view(feats[0].shape[0], output_channels, -1) for xi in feats], 2
+        ).split(
+            (self.reg_max * 4, class_count), 1
         )
 
 
@@ -85,6 +88,18 @@ def process_mask_native(protos, masks_in, bboxes, shape):
     masks = scale_masks(masks[None], shape)[0]  # CHW
     masks = crop_mask(masks, bboxes)  # CHW
     return masks.gt_(0.0)
+
+
+def remove_right_top_padding(masks, original_shape, padded_shape):
+    """Crop RightTopPad output back to the original top/right-aligned image."""
+    original_height, original_width = original_shape
+    padded_height, padded_width = padded_shape
+    if original_height > padded_height or original_width > padded_width:
+        raise ValueError(
+            f"original shape {original_shape} exceeds padded shape {padded_shape}"
+        )
+    pad_top = padded_height - original_height
+    return masks[:, pad_top:pad_top + original_height, :original_width]
 
 
 def scale_masks(masks, shape, padding: bool = True):

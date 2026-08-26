@@ -6,6 +6,7 @@ from torch.utils.data.distributed import DistributedSampler
 from .dataset_template import custom_collate
 
 from .kitti_dataset import KittiDataset
+from .samplers import CappedClassAwareSampler
 
 __all__ = {
     'KittiDataset': KittiDataset,
@@ -25,7 +26,17 @@ def build_dataloader(data_cfg, batch_size, is_dist, workers, pin_memory, mode):
     # visualize_stereo_sample(dataset[0], save_path=None)
 
     shuffle = True if mode=='training' else False
-    if is_dist:
+    sampling_cfg = data_cfg.get('CLASS_AWARE_SAMPLING', {})
+    use_class_aware_sampling = shuffle and sampling_cfg.get('ENABLED', False)
+    if use_class_aware_sampling:
+        sampler = CappedClassAwareSampler(
+            dataset,
+            repeat_threshold=sampling_cfg.get('REPEAT_THRESHOLD', 0.1),
+            max_repeat_factor=sampling_cfg.get('MAX_REPEAT_FACTOR', 3.0),
+            max_extra_fraction=sampling_cfg.get('MAX_EXTRA_FRACTION', 0.1),
+            seed=sampling_cfg.get('SEED', 0),
+        )
+    elif is_dist:
         sampler = DistributedSampler(dataset, shuffle=shuffle)
     else:
         sampler = RandomSampler(dataset) if shuffle else SequentialSampler(dataset)
@@ -40,7 +51,7 @@ def build_dataloader(data_cfg, batch_size, is_dist, workers, pin_memory, mode):
                                      batch_uniform=batch_uniform, random_type=random_type,
                                      h_range=h_range, w_range=w_range)
 
-    loader = DataLoader(
+    loader_kwargs = dict(
         dataset=dataset,
         batch_size=batch_size,
         sampler=sampler,
@@ -48,8 +59,13 @@ def build_dataloader(data_cfg, batch_size, is_dist, workers, pin_memory, mode):
         collate_fn=partial_custom_collate,
         pin_memory=pin_memory,
         drop_last=False,
-        prefetch_factor=2,    # 每个 worker 预取2个批次
-        persistent_workers=True  # 避免重复初始化 worker
     )
+    if workers > 0:
+        loader_kwargs.update(
+            prefetch_factor=2,       # 每个 worker 预取 2 个批次
+            persistent_workers=True  # 避免重复初始化 worker
+        )
+
+    loader = DataLoader(**loader_kwargs)
 
     return dataset, loader, sampler

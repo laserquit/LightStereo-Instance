@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Tuple, Union
 from stereo.modeling.common.edge_utils import disparity_to_edge_map
-from stereo.modeling.seg.edge_refine import EdgeGuidedProtoRefiner, EdgeAlignLossProto
+from stereo.modeling.seg.edge_refine import EdgeGuidedProtoRefiner
 import time
 __all__ = ["EdgeAwareSegPost"]
 def _parse_segment_output(seg_out: Union[Tuple, list]):
@@ -45,7 +45,6 @@ class EdgeAwareSegPost(nn.Module):
         self.nm = nm
         self.lambda_edge = lambda_edge
         self.refiner = EdgeGuidedProtoRefiner(nm=nm, mid=mid, dilations=dilations)
-        self.edge_loss = EdgeAlignLossProto(mode=loss_mode, alpha=alpha)
     @torch.no_grad()
     def _make_disp_edge(self, disparity_map: torch.Tensor) -> torch.Tensor:
         # disparity_map: (B,1,H,W)
@@ -59,10 +58,9 @@ class EdgeAwareSegPost(nn.Module):
         #print(time.time()-time0)
         # 细化原型
         p_refined = self.refiner(p, disp_edge)
-        loss_dict = {}
-        if training and self.lambda_edge > 0.0:
-            loss_e = self.edge_loss(p_refined, disp_edge)
-            loss_dict["loss_edge_proto"] = loss_e * self.lambda_edge
+        # Target assignment happens in SegmentationLoss.  Pass the detached edge
+        # map there so alignment is computed on composed positive instance masks.
+        loss_dict = {"disp_edge": disp_edge} if training and self.lambda_edge > 0.0 else {}
         # 按原格式回传（仅替换 p -> p_refined）
         if parsed["mode"] == "train":
             return (parsed["x"], parsed["mc"], p_refined), loss_dict
