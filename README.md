@@ -1,5 +1,6 @@
 # LightStereo-Instance
-Official PyTorch implementation of "LightStereo-Instance: A Unified Real-Time Model for Stereo Matching and Instance Segmentation". Includes code and the KITTI2015-IS dataset.
+Official PyTorch implementation of "LightStereo-Instance: A Unified Real-Time Model for Stereo Matching and Instance Segmentation".
+This repository includes the KITTI2015-IS annotations. The original KITTI 2015 stereo images must be downloaded separately.
 
 ## Installation
 
@@ -110,22 +111,43 @@ python tools/train.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml
 
 ## Get trained model
 
-You can get the pretrained weights on [drive](https://drive.google.com/file/d/1IBAtLcYEG3uGcEyuhcQ47dPbBPg8t2xi/view?usp=drive_link).
+You can get the pretrained weights on [drive](https://drive.google.com/file/d/1jOnDsFK-lAxQmOA56QRy1h4PobHjkIcu/view?usp=sharing).
 
 ## Val
 
+Stereo matching evaluation:
+
+```bash
+python tools/evalstereo.py \
+  --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml \
+  --pretrained_model yourweights.pth
 ```
-python tools/eval.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml  --pretrained_model your_pretrained_ckpt_path
+
+Instance segmentation evaluation:
+
+```bash
+python tools/evalseg.py \
+  --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml \
+  --pretrained_model yourweights.pth \
+  --save_format none
 ```
 
 ## Infer
 Infer the trained model by
-```
-python tools/infer.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml --left_img_path your_left_img_path --right_img_path your_right_img_path
+```bash
+python tools/infer.py \
+  --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml \
+  --left_img_path your_left_img_path \
+  --right_img_path your_right_img_path \
+  --pretrained_model yourweights.pth
 ```
 
 Infer pointcloud by
-```
-python tools/inferpointcloud.py --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml --left_img_path your_left_img_path --right_img_path your_right_img_path
+```bash
+python tools/inferpointcloud.py \
+  --cfg_file cfgs/lightstereo/lightstereo_s_kitti.yaml \
+  --left_img_path your_left_img_path \
+  --right_img_path your_right_img_path \
+  --pretrained_model yourweights.pth
 ```
 
